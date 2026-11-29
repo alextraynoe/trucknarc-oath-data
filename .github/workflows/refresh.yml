@@ -20,7 +20,7 @@ jobs:
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
-          git add idling_violations.json.gz
+          git add idling_violations.json.deflate
           git diff --staged --quiet && echo "No changes" && exit 0
           git commit -m "Refresh idling violations snapshot"
           git push
