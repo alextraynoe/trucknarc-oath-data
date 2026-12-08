@@ -1,9 +1,11 @@
-name: Refresh idling violations snapshot
+name: Refresh data snapshots
 
 on:
   schedule:
-    # NYC Open Data's own bulk sync for this dataset runs roughly once a day — matching that
-    # cadence means this snapshot is never meaningfully staler than the live API would be.
+    # NYC Open Data's own bulk sync for the idling dataset runs roughly once a day — matching
+    # that cadence means this snapshot is never meaningfully staler than the live API would be.
+    # FMCSA's census file changes far less often, but there's no cost to checking at the same
+    # cadence as a second step in the same run.
     - cron: "0 11 * * *"
   workflow_dispatch: {}
 
@@ -14,13 +16,22 @@ jobs:
       contents: write
     steps:
       - uses: actions/checkout@v4
-      - name: Fetch latest snapshot
+      # Each fetch is independent and can fail on its own (NYC's OATH API has had real outages;
+      # FMCSA's is a separate, unrelated service) — `continue-on-error` so one source being down
+      # doesn't also block refreshing the other. Either script refuses to write/commit its own
+      # file on a bad run (see each script's own validation), so a failure here just means that
+      # one file stays as it was, not that it's overwritten with something broken.
+      - name: Fetch latest idling-violations snapshot
         run: python3 scripts/fetch.py
+        continue-on-error: true
+      - name: Fetch latest FMCSA carriers snapshot
+        run: python3 scripts/fetch_fmcsa.py
+        continue-on-error: true
       - name: Commit if changed
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
-          git add idling_violations.json.deflate
+          git add idling_violations.json.deflate fmcsa_carriers.json.deflate
           git diff --staged --quiet && echo "No changes" && exit 0
-          git commit -m "Refresh idling violations snapshot"
+          git commit -m "Refresh data snapshots"
           git push
