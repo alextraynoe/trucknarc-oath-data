@@ -19,6 +19,27 @@ Notably respondent_address_house/borough/zip_code are the ONLY address fields NY
 the respondent — no street, city, or state. That's a known gap; the app fills it in with a
 one-off Claude+web-search lookup only when a company isn't already in Alex's own curated lists
 and FMCSA can't find it either (see CompanyDirectory.swift).
+
+Found 12/8/2026: this script had NO validation anywhere in its pipeline. Socrata (NYC Open
+Data's platform) occasionally answers even a well-formed request with a JSON *object*
+(`{"message": ..., "errorCode": ..., "data": ...}`) instead of the expected array of rows —
+sometimes over plain HTTP 200, sometimes a non-200 that curl's `-s` flag (no `-f`) doesn't
+surface as a failure at all, since curl itself still "succeeded" at making the request. Neither
+case was ever checked for:
+  - `fetch_page` accepted ANY valid JSON as a page, never checking it was actually a *list*.
+  - The retry loop keyed off curl's own exit code, which is 0 even for a non-200 HTTP response —
+    so an HTTP error from Socrata never even triggered a retry.
+  - `main()`'s `rows.extend(page)` on a *dict* page silently iterates its three string KEYS as if
+    they were three real ticket rows (Python's normal dict-iteration behavior) instead of raising.
+  - Nothing checked the final row count was remotely plausible before writing and committing.
+The result: at least two broken pushes landed in the live repo before anyone noticed — Dec 6
+wrote a 3.3M-row-short partial file after an early page failed silently, and Dec 8 wrote a
+29-byte file containing literally the three strings "message"/"errorCode"/"data" as its only
+"rows", after the very first page got an error object back. Every phone that downloaded either
+of those got corrupted or empty prior-offense data with no visible explanation beyond a generic
+decode failure. Fixed with HTTP-status checking, page-shape validation, and a final floor on the
+total row count below which the whole run fails loudly (non-zero exit, no commit) instead of
+quietly overwriting good data with bad.
 """
 import json
 import zlib
@@ -28,6 +49,10 @@ import time
 
 ENDPOINT = "https://data.cityofnewyork.us/resource/jz4z-kudi.json"
 PAGE_SIZE = 50000
+# The real count has been ~365K-372K every successful run since this was built (11/25/2026).
+# Floor set well below that — comfortable margin for genuine future growth/shrinkage in NYC's
+# own data — but far above what any partial/broken response could plausibly produce.
+MIN_PLAUSIBLE_ROWS = 300_000
 
 FIELDS = [
     "ticket_number", "violation_date", "issuing_agency",
@@ -56,12 +81,13 @@ def fetch_page(offset: int) -> list:
         "$limit": str(PAGE_SIZE),
         "$offset": str(offset),
     }
-    query = "&".join(f"{k}={v}" for k, v in params.items())
     # curl, not urllib — this project's own CLAUDE.md notes urllib's SSL verification fails
-    # under isolated/sandboxed Python; curl sidesteps it cleanly.
-    url = f"{ENDPOINT}?{query}"
+    # under isolated/sandboxed Python; curl sidesteps it cleanly. `-w "\n%{http_code}"` appends
+    # the status code as a trailing line, since curl's own exit code stays 0 even for a 4xx/5xx
+    # HTTP response (curl only reports *transport*-level failures, not HTTP-level ones) — without
+    # reading this, a Socrata error response looked identical to success.
     for attempt in range(3):
-        out = subprocess.run(["curl", "-s", "-m", "60", "-G", ENDPOINT,
+        out = subprocess.run(["curl", "-s", "-m", "60", "-G", ENDPOINT, "-w", "\n%{http_code}",
                                "--data-urlencode", f"$select={params['$select']}",
                                "--data-urlencode", f"$where={WHERE}",
                                "--data-urlencode", f"$order={params['$order']}",
@@ -69,13 +95,26 @@ def fetch_page(offset: int) -> list:
                                "--data-urlencode", f"$offset={offset}"],
                               capture_output=True, timeout=70)
         if out.returncode == 0 and out.stdout:
-            try:
-                return json.loads(out.stdout)
-            except json.JSONDecodeError:
-                pass
+            text = out.stdout.decode("utf-8", errors="replace")
+            body, _, status = text.rpartition("\n")
+            if status.strip() == "200":
+                try:
+                    parsed = json.loads(body)
+                except json.JSONDecodeError:
+                    parsed = None
+                # The one check that was missing entirely: a page must be a LIST of row objects.
+                # Socrata's own error shape is a JSON *object* (message/errorCode/data) — valid
+                # JSON, wrong shape — and silently accepting it here is exactly what corrupted the
+                # last two runs.
+                if isinstance(parsed, list):
+                    return parsed
+                print(f"  offset {offset}: got a 200 but the body wasn't a row list "
+                      f"({type(parsed).__name__}) — {body[:200]!r}", file=sys.stderr)
+            else:
+                print(f"  offset {offset}: HTTP {status.strip() or '?'} — {body[:200]!r}", file=sys.stderr)
         print(f"  retry {attempt + 1} at offset {offset}", file=sys.stderr)
         time.sleep(2)
-    raise RuntimeError(f"Failed to fetch page at offset {offset} after 3 attempts")
+    raise RuntimeError(f"Failed to fetch a valid page at offset {offset} after 3 attempts")
 
 
 def main():
@@ -90,6 +129,15 @@ def main():
         offset += PAGE_SIZE
         if len(page) < PAGE_SIZE:
             break
+
+    if len(rows) < MIN_PLAUSIBLE_ROWS:
+        # Fail loudly instead of writing/committing — a short run here used to silently overwrite
+        # a good snapshot with a broken one, breaking prior-offense lookups on every phone with no
+        # visible cause until someone actually noticed the feature wasn't working.
+        print(f"REFUSING TO WRITE: only {len(rows)} rows, below the {MIN_PLAUSIBLE_ROWS} floor — "
+              f"this run almost certainly hit a Socrata error partway through. Leaving the "
+              f"existing committed snapshot untouched.", file=sys.stderr)
+        sys.exit(1)
 
     raw = json.dumps(rows, separators=(",", ":")).encode("utf-8")
     compressor = zlib.compressobj(9, zlib.DEFLATED, -15)
