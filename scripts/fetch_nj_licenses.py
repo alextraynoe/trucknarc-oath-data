@@ -53,6 +53,7 @@ Positional arrays, not keyed objects — same reasoning as fetch_fmcsa.py / fetc
 import json
 import re
 import sys
+import tempfile
 import zlib
 from pathlib import Path
 
@@ -166,7 +167,10 @@ def parse_file(path: Path):
 
 
 def main():
-    scratch = Path("/private/tmp/claude-501/s/220790437983/scratchpad/nj_licenses_raw")
+    # Found 12/9/2026: hardcoded to one developer's local sandbox path, so every GitHub Actions
+    # run crashed before scraping a single profession — `continue-on-error` in the workflow hid
+    # it as an overall job "success". tempfile.gettempdir() resolves correctly anywhere.
+    scratch = Path(tempfile.gettempdir()) / "nj_licenses_raw"
     scratch.mkdir(parents=True, exist_ok=True)
 
     jobs = [(prof, "Y") for prof in BUSINESS_PROFESSIONS] + [(prof, "N") for prof in PERSON_PROFESSIONS]

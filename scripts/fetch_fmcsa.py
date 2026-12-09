@@ -26,6 +26,7 @@ final count falls far short of what's normal.
 """
 import json
 import os
+import tempfile
 import zlib
 import subprocess
 import sys
@@ -33,8 +34,12 @@ import time
 
 import db
 
-# Outside the repo on purpose — this is resume state, not something to ever commit.
-CHECKPOINT_PATH = "/private/tmp/claude-501/s/220790437983/scratchpad/fmcsa_fetch_checkpoint.jsonl"
+# Outside the repo on purpose — this is resume state, not something to ever commit. Found
+# 12/9/2026: this was hardcoded to one developer's local sandbox path, so every GitHub Actions
+# run crashed with FileNotFoundError before fetching a single FMCSA row — `continue-on-error` in
+# the workflow hid the failure as an overall job "success", so this went unnoticed for a while.
+# `tempfile.gettempdir()` resolves correctly on any machine (CI runner or a laptop).
+CHECKPOINT_PATH = os.path.join(tempfile.gettempdir(), "fmcsa_fetch_checkpoint.jsonl")
 
 ENDPOINT = "https://data.transportation.gov/resource/az4n-8mr2.json"
 PAGE_SIZE = 50000

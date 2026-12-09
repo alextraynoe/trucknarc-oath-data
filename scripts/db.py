@@ -36,6 +36,17 @@ CORPORATE_WORDS = {"INC", "INCORPORATED", "LLC", "CORP", "CORPORATION", "CO", "C
 
 # Mirrors PriorOffense.parsePlate's `plateRegex` exactly (TruckNarcAI/Models/PriorOffense.swift).
 _PLATE_RE = re.compile(r"\b([A-Z]{2})\s+LICENSE\s+PLATE\s+([A-Z0-9\-]+)")
+_DAY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
+
+def violation_day(raw: str | None) -> str | None:
+    """Mirrors PriorOffense.day(from:) exactly — first 10 chars, validated as yyyy-MM-dd.
+    Precomputed so the app's plate-lookup query can filter/sort on a clean indexed column
+    instead of a raw ISO-ish string that sometimes carries a time suffix."""
+    if not raw or len(raw) < 10:
+        return None
+    d = raw[:10]
+    return d if _DAY_RE.match(d) else None
 
 
 def normalize_respondent(s: str) -> str:
@@ -80,9 +91,10 @@ CREATE TABLE IF NOT EXISTS oath_idling (
     charge_4_code_section TEXT, charge_4_code_description TEXT,
     plate_normalized TEXT,
     plate_state TEXT,
-    plate_complete INTEGER
+    plate_complete INTEGER,
+    violation_day TEXT
 );
-CREATE INDEX IF NOT EXISTS idx_oath_plate ON oath_idling(plate_normalized, plate_state);
+CREATE INDEX IF NOT EXISTS idx_oath_plate ON oath_idling(plate_normalized, plate_state, violation_day);
 CREATE INDEX IF NOT EXISTS idx_oath_respondent ON oath_idling(respondent_last_name);
 
 CREATE TABLE IF NOT EXISTS fmcsa_carriers (
@@ -130,7 +142,24 @@ CREATE TABLE IF NOT EXISTS sync_state (
 def connect() -> sqlite3.Connection:
     conn = sqlite3.connect(DB_PATH)
     conn.executescript(SCHEMA)
+    _migrate(conn)
     return conn
+
+
+def _migrate(conn: sqlite3.Connection) -> None:
+    """Additive, idempotent migrations for a data.sqlite published before a column existed —
+    the file lives on as a GitHub Release asset across runs, not recreated from the schema each
+    time, so a new column needs an explicit ALTER + backfill, not just a CREATE TABLE change."""
+    cols = {row[1] for row in conn.execute("PRAGMA table_info(oath_idling)")}
+    if "violation_day" not in cols:
+        conn.execute("ALTER TABLE oath_idling ADD COLUMN violation_day TEXT")
+        conn.execute(
+            "UPDATE oath_idling SET violation_day = "
+            "CASE WHEN length(violation_date) >= 10 AND substr(violation_date,1,10) GLOB "
+            "'[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]' THEN substr(violation_date,1,10) ELSE NULL END"
+        )
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_oath_plate ON oath_idling(plate_normalized, plate_state, violation_day)")
+        conn.commit()
 
 
 def get_cursor(conn: sqlite3.Connection, source: str) -> str | None:
@@ -150,6 +179,7 @@ def set_sync_state(conn: sqlite3.Connection, source: str, cursor: str, row_count
 def upsert_oath(conn: sqlite3.Connection, rows: list[dict]) -> None:
     for r in rows:
         plate, state, complete = parse_plate(r.get("violation_details"))
+        vday = violation_day(r.get("violation_date"))
         conn.execute(
             """INSERT INTO oath_idling (
                 ticket_number, violation_date, issuing_agency, respondent_last_name,
@@ -159,8 +189,8 @@ def upsert_oath(conn: sqlite3.Connection, rows: list[dict]) -> None:
                 charge_2_code_section, charge_2_code_description,
                 charge_3_code_section, charge_3_code_description,
                 charge_4_code_section, charge_4_code_description,
-                plate_normalized, plate_state, plate_complete
-            ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                plate_normalized, plate_state, plate_complete, violation_day
+            ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
             ON CONFLICT(ticket_number) DO UPDATE SET
                 violation_date=excluded.violation_date, issuing_agency=excluded.issuing_agency,
                 respondent_last_name=excluded.respondent_last_name,
@@ -178,7 +208,7 @@ def upsert_oath(conn: sqlite3.Connection, rows: list[dict]) -> None:
                 charge_4_code_section=excluded.charge_4_code_section,
                 charge_4_code_description=excluded.charge_4_code_description,
                 plate_normalized=excluded.plate_normalized, plate_state=excluded.plate_state,
-                plate_complete=excluded.plate_complete""",
+                plate_complete=excluded.plate_complete, violation_day=excluded.violation_day""",
             (
                 r.get("ticket_number"), r.get("violation_date"), r.get("issuing_agency"),
                 r.get("respondent_last_name"), r.get("respondent_address_house"),
@@ -188,7 +218,7 @@ def upsert_oath(conn: sqlite3.Connection, rows: list[dict]) -> None:
                 r.get("charge_2_code_section"), r.get("charge_2_code_description"),
                 r.get("charge_3_code_section"), r.get("charge_3_code_description"),
                 r.get("charge_4_code_section"), r.get("charge_4_code_description"),
-                plate, state, int(complete) if complete is not None else None,
+                plate, state, int(complete) if complete is not None else None, vday,
             ),
         )
 
