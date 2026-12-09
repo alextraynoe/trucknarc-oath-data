@@ -4,8 +4,9 @@ on:
   schedule:
     # NYC Open Data's own bulk sync for the idling dataset runs roughly once a day — matching
     # that cadence means this snapshot is never meaningfully staler than the live API would be.
-    # FMCSA's census file changes far less often, but there's no cost to checking at the same
-    # cadence as a second step in the same run.
+    # This is an upstream, free (GitHub Actions) refresh only — it does NOT mean phones re-
+    # download daily; TruckNarcAI checks for an update on its own, much slower cadence (see
+    # LocalDataStore.swift), so this just keeps the committed files fresh for whenever it does.
     - cron: "0 11 * * *"
   workflow_dispatch: {}
 
@@ -16,37 +17,26 @@ jobs:
       contents: write
     steps:
       - uses: actions/checkout@v4
-      # data.sqlite itself is NOT committed to git — a single run already exceeds GitHub's 100MB
-      # per-file limit once FMCSA's 2.25M rows are in, and a 300MB+ binary that changes daily
-      # would bloat repo history without bound anyway. It lives instead as an asset on the
-      # `data-latest` GitHub Release (free, unlimited bandwidth on a public repo, no LFS needed,
-      # 2GB per-asset cap). Pull down whatever was last published so this run's incremental
-      # fetches (cursor-based, see db.py) have something to build on; a genuinely first-ever run
-      # has no release yet, so a missing download here just means every source does its one-time
-      # full backfill.
-      # The release holds data.sqlite.deflate (raw-deflate compressed, see pack_db.py) rather
-      # than the plain file — compressed, this is currently ~1/4 the size, and TruckNarcAI's own
-      # download must stay small since it's fetched to a phone, not another CI runner.
-      - name: Download and unpack previous data.sqlite
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      # oath.sqlite / ny_corporations.sqlite / nj_licenses.sqlite are each small enough (see
+      # README) to commit straight to git, compressed, exactly like the old *.json.deflate files
+      # always were — no GitHub Release needed. (FMCSA isn't one of these three: it has no local
+      # snapshot at all anymore — TruckNarcAI looks it up live per-company instead. See db.py's
+      # module docstring for why that one specifically stopped being mirrored.) `git checkout`
+      # above already restored whatever was last committed; unpack each to the plain .sqlite file
+      # so this run's incremental fetches (cursor-based, see db.py) build on it. A first-ever run
+      # has no committed .deflate file yet, so a missing one just means a full backfill.
+      - name: Unpack previous sqlite snapshots
         run: |
-          if gh release download data-latest -p data.sqlite.deflate --clobber; then
-            python3 scripts/unpack_db.py
-          else
-            echo "no previous release yet — full backfill this run"
-          fi
+          python3 scripts/unpack_db.py oath
+          python3 scripts/unpack_db.py ny_corporations
+          python3 scripts/unpack_db.py nj_licenses
       # Each fetch is independent and can fail on its own (NYC's OATH API has had real outages;
-      # FMCSA's is a separate, unrelated service; NY DOS and NJ mylicense.com are separate again)
-      # — `continue-on-error` so one source being down doesn't also block refreshing the others.
-      # Every script refuses to write/commit its own file on a bad run (see each script's own
-      # validation), so a failure here just means that one file stays as it was, not that it's
-      # overwritten with something broken.
+      # NY DOS and NJ mylicense.com are separate services again) — `continue-on-error` so one
+      # source being down doesn't also block refreshing the others. Every script refuses to
+      # write/commit on a bad run (see each script's own validation), so a failure here just
+      # means that one file stays as it was, not that it's overwritten with something broken.
       - name: Fetch latest idling-violations snapshot
         run: python3 scripts/fetch.py
-        continue-on-error: true
-      - name: Fetch latest FMCSA carriers snapshot
-        run: python3 scripts/fetch_fmcsa.py
         continue-on-error: true
       - name: Fetch latest NY corporations snapshot
         run: python3 scripts/fetch_ny_corporations.py
@@ -59,25 +49,14 @@ jobs:
       - name: Fetch latest NJ licenses snapshot
         run: python3 scripts/fetch_nj_licenses.py
         continue-on-error: true
-      - name: Compress and publish data.sqlite to the data-latest release
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          if [ ! -f data.sqlite ]; then
-            echo "no data.sqlite produced this run (every fetch step failed) — nothing to publish"
-            exit 0
-          fi
-          python3 scripts/pack_db.py
-          gh release view data-latest >/dev/null 2>&1 || gh release create data-latest --title "Latest data snapshot" --notes "Auto-updated by refresh.yml — see README for schema."
-          gh release upload data-latest data.sqlite.deflate --clobber
-      - name: Commit legacy JSON snapshots if changed
+      - name: Pack and commit sqlite snapshots if changed
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
-          # Kept only until TruckNarcAI ships reading data.sqlite directly — see each
-          # fetch_*.py's "Legacy JSON output" comment. These stay small enough (compressed) to
-          # commit normally; data.sqlite does not, see the release-publish step above.
-          git add idling_violations.json.deflate fmcsa_carriers.json.deflate ny_corporations.json.deflate nj_licenses.json.deflate
+          for name in oath ny_corporations nj_licenses; do
+            [ -f "$name.sqlite" ] && python3 scripts/pack_db.py "$name"
+          done
+          git add oath.sqlite.deflate ny_corporations.sqlite.deflate nj_licenses.sqlite.deflate
           git diff --staged --quiet && echo "No changes" && exit 0
           git commit -m "Refresh data snapshots"
           git push

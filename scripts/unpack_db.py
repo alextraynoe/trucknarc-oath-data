@@ -1,11 +1,15 @@
 #!/usr/bin/env python3
 """
-Decompresses data.sqlite.deflate -> data.sqlite (raw deflate, wbits=-15 — see pack_db.py).
-Streamed in chunks for the same reason pack_db.py streams on the way in. Used at the start of
-each workflow run to recover the previous run's database before this run's incremental fetches
-build on it; a missing/absent .deflate file (first run ever) just means every source does its
-one-time full backfill, same as before this compression step existed.
+Decompresses <name>.sqlite.deflate -> <name>.sqlite (raw deflate, wbits=-15 — see pack_db.py).
+
+Usage: python3 scripts/unpack_db.py oath   (or ny_corporations / nj_licenses)
+
+Used at the start of each workflow run to recover the previous run's committed database before
+this run's incremental fetches build on it; a missing .deflate file (first run ever for that
+source) just means that source does its one-time full backfill, same as before this compression
+step existed.
 """
+import os
 import sys
 import zlib
 
@@ -13,13 +17,17 @@ CHUNK = 4 * 1024 * 1024
 
 
 def main():
+    name = sys.argv[1]
+    src, dst = f"{name}.sqlite.deflate", f"{name}.sqlite"
+    if not os.path.exists(src):
+        print(f"{src} not found — {name} will do a full backfill this run")
+        return
     decompressor = zlib.decompressobj(-15)
-    with open("data.sqlite.deflate", "rb") as src, open("data.sqlite", "wb") as dst:
-        while chunk := src.read(CHUNK):
-            dst.write(decompressor.decompress(chunk))
-        dst.write(decompressor.flush())
-    import os
-    print(f"Decompressed data.sqlite.deflate to data.sqlite ({os.path.getsize('data.sqlite')} bytes)")
+    with open(src, "rb") as f, open(dst, "wb") as out:
+        while chunk := f.read(CHUNK):
+            out.write(decompressor.decompress(chunk))
+        out.write(decompressor.flush())
+    print(f"Decompressed {src} to {dst} ({os.path.getsize(dst)} bytes)")
 
 
 if __name__ == "__main__":

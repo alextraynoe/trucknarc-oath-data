@@ -1,36 +1,50 @@
 #!/usr/bin/env python3
 """
-Shared SQLite layer for all four fetch_*.py scripts — replaces the old
-"build one big JSON array, deflate-compress it" output with one committed `data.sqlite`
-(`oath_idling`, `fmcsa_carriers`, `ny_corporations`, `nj_licenses`, plus a `sync_state` table
-recording each source's last-ingested cursor) so the app can open it directly with no JSON
-decoding and no full-dataset array ever held in memory — see TruckNarcAI's own crash reports
-(12/9/2026): every on-device crash on the iPhone XR traced to decoding one of these snapshots'
-multi-hundred-thousand-row JSON array into memory at once. FMCSA alone is 2.25M rows.
+Shared SQLite layer for fetch.py / fetch_ny_corporations.py / fetch_nj_licenses.py. Each source
+gets its OWN small sqlite file (`oath.sqlite`, `ny_corporations.sqlite`, `nj_licenses.sqlite`),
+each small enough to commit to git directly and compressed the same way the old *.json.deflate
+snapshots always were — no GitHub Release, no size-tier juggling needed for any of these three.
+
+FMCSA is deliberately NOT one of these. It used to be (2.25M rows nationwide, ~146MB
+compressed) — the single biggest reason this pipeline kept growing (too big for git -> GitHub
+Release -> too big to ship raw -> compress -> still a bulk re-download every time it changed).
+TruckNarcAI now looks FMCSA carriers up live, per company, against data.transportation.gov
+directly (see FMCSAClient.swift) instead of mirroring the whole registry — a company lookup is
+a handful of rows over the network, never a multi-million-row download+decode. That live lookup
+needs no local snapshot and nothing here builds one.
+
+No JSON decoding and no full-dataset array is ever held in memory on-device for the three
+sources that DO get a local copy — see TruckNarcAI's own crash reports (12/9/2026): every
+on-device crash on the iPhone XR traced to decoding one of these snapshots' multi-hundred-
+thousand-row JSON array into memory at once. Indexed SQLite queries never materialize more than
+the matching rows, regardless of the table's size on disk.
 
 `oath_idling` carries two columns precomputed here, not on the phone: `plate_normalized` and
 `plate_state`, parsed out of `violation_details` with the exact same regex
 `PriorOffense.parsePlate` uses in the app (TruckNarcAI/Models/PriorOffense.swift) — parsing once
 here, indexed, means a plate lookup is `WHERE plate_normalized = ? AND plate_state = ?` instead of
-a per-row regex scan over the whole table on-device. The three company tables carry a
+a per-row regex scan over the whole table on-device. The NY corporations table carries a
 `name_normalized` column the same way, mirroring `PriorOffense.normalizeRespondent`.
 
 Incremental: OATH (by `ticket_number`) and NY corporations (by `dos_id`) use Socrata's own
 `$order` column as a stable, monotonically-assigned cursor, so each run only fetches rows past
-the last-seen one and UPSERTs them — a full rebuild only happens the first time `data.sqlite`
-doesn't exist yet. FMCSA does the same by `dot_number`, with one known gap: a carrier whose
-`status_code` flips from active to inactive AFTER we've already ingested it won't be re-checked
-(nothing revisits an already-seen `dot_number`), so a very small number of now-inactive carriers
-can linger in the local table until FMCSA assigns enough new DOT numbers to make the drift
-noticeable — acceptable for an address-lookup fallback, not acceptable to pretend isn't a
-limitation. NJ licenses has no stable cursor at all (it's a full Playwright scrape of a wizard,
-not a queryable API) — that source's table is fully replaced every run instead of UPSERted.
+the last-seen one and UPSERTs them — a full rebuild only happens the first time a source's
+sqlite file doesn't exist yet. NJ licenses has no stable cursor at all (it's a full Playwright
+scrape of a wizard, not a queryable API) — that source's table is fully replaced every run
+instead of UPSERTed.
 """
 import re
 import sqlite3
 from pathlib import Path
 
-DB_PATH = Path(__file__).resolve().parent.parent / "data.sqlite"
+REPO_ROOT = Path(__file__).resolve().parent.parent
+
+# One small file per source — see module docstring for why FMCSA isn't one of these.
+DB_PATHS = {
+    "oath": REPO_ROOT / "oath.sqlite",
+    "ny_corporations": REPO_ROOT / "ny_corporations.sqlite",
+    "nj_licenses": REPO_ROOT / "nj_licenses.sqlite",
+}
 
 CORPORATE_WORDS = {"INC", "INCORPORATED", "LLC", "CORP", "CORPORATION", "CO", "COMPANY", "LTD", "LP", "LLP", "THE"}
 
@@ -73,7 +87,8 @@ def parse_plate(details: str):
     return plate, state, bool(rest)
 
 
-SCHEMA = """
+SCHEMAS = {
+    "oath": """
 CREATE TABLE IF NOT EXISTS oath_idling (
     ticket_number TEXT PRIMARY KEY,
     violation_date TEXT,
@@ -97,17 +112,14 @@ CREATE TABLE IF NOT EXISTS oath_idling (
 CREATE INDEX IF NOT EXISTS idx_oath_plate ON oath_idling(plate_normalized, plate_state, violation_day);
 CREATE INDEX IF NOT EXISTS idx_oath_respondent ON oath_idling(respondent_last_name);
 
-CREATE TABLE IF NOT EXISTS fmcsa_carriers (
-    dot_number TEXT PRIMARY KEY,
-    legal_name TEXT,
-    dba_name TEXT,
-    phy_street TEXT, phy_city TEXT, phy_state TEXT, phy_zip TEXT, phy_country TEXT,
-    status_code TEXT,
-    power_units TEXT,
-    name_normalized TEXT
+CREATE TABLE IF NOT EXISTS sync_state (
+    source TEXT PRIMARY KEY,
+    last_cursor TEXT,
+    last_synced_at TEXT,
+    row_count INTEGER
 );
-CREATE INDEX IF NOT EXISTS idx_fmcsa_name ON fmcsa_carriers(name_normalized);
-
+""",
+    "ny_corporations": """
 CREATE TABLE IF NOT EXISTS ny_corporations (
     dos_id TEXT PRIMARY KEY,
     current_entity_name TEXT,
@@ -117,6 +129,14 @@ CREATE TABLE IF NOT EXISTS ny_corporations (
 );
 CREATE INDEX IF NOT EXISTS idx_nycorp_name ON ny_corporations(name_normalized);
 
+CREATE TABLE IF NOT EXISTS sync_state (
+    source TEXT PRIMARY KEY,
+    last_cursor TEXT,
+    last_synced_at TEXT,
+    row_count INTEGER
+);
+""",
+    "nj_licenses": """
 CREATE TABLE IF NOT EXISTS nj_licenses (
     full_name TEXT,
     license_no TEXT,
@@ -136,20 +156,22 @@ CREATE TABLE IF NOT EXISTS sync_state (
     last_synced_at TEXT,
     row_count INTEGER
 );
-"""
+""",
+}
 
 
-def connect() -> sqlite3.Connection:
-    conn = sqlite3.connect(DB_PATH)
-    conn.executescript(SCHEMA)
-    _migrate(conn)
+def connect(source: str) -> sqlite3.Connection:
+    conn = sqlite3.connect(DB_PATHS[source])
+    conn.executescript(SCHEMAS[source])
+    if source == "oath":
+        _migrate_oath(conn)
     return conn
 
 
-def _migrate(conn: sqlite3.Connection) -> None:
-    """Additive, idempotent migrations for a data.sqlite published before a column existed —
-    the file lives on as a GitHub Release asset across runs, not recreated from the schema each
-    time, so a new column needs an explicit ALTER + backfill, not just a CREATE TABLE change."""
+def _migrate_oath(conn: sqlite3.Connection) -> None:
+    """Additive, idempotent migration for an oath.sqlite committed before `violation_day`
+    existed — the file lives on in git across runs, not recreated from the schema each time, so
+    a new column needs an explicit ALTER + backfill, not just a CREATE TABLE change."""
     cols = {row[1] for row in conn.execute("PRAGMA table_info(oath_idling)")}
     if "violation_day" not in cols:
         conn.execute("ALTER TABLE oath_idling ADD COLUMN violation_day TEXT")
@@ -219,30 +241,6 @@ def upsert_oath(conn: sqlite3.Connection, rows: list[dict]) -> None:
                 r.get("charge_3_code_section"), r.get("charge_3_code_description"),
                 r.get("charge_4_code_section"), r.get("charge_4_code_description"),
                 plate, state, int(complete) if complete is not None else None, vday,
-            ),
-        )
-
-
-def upsert_fmcsa(conn: sqlite3.Connection, rows: list[dict]) -> None:
-    for r in rows:
-        legal = r.get("legal_name") or ""
-        dba = r.get("dba_name") or ""
-        name_norm = normalize_respondent(legal) or normalize_respondent(dba)
-        conn.execute(
-            """INSERT INTO fmcsa_carriers (
-                dot_number, legal_name, dba_name, phy_street, phy_city, phy_state, phy_zip,
-                phy_country, status_code, power_units, name_normalized
-            ) VALUES (?,?,?,?,?,?,?,?,?,?,?)
-            ON CONFLICT(dot_number) DO UPDATE SET
-                legal_name=excluded.legal_name, dba_name=excluded.dba_name,
-                phy_street=excluded.phy_street, phy_city=excluded.phy_city,
-                phy_state=excluded.phy_state, phy_zip=excluded.phy_zip,
-                phy_country=excluded.phy_country, status_code=excluded.status_code,
-                power_units=excluded.power_units, name_normalized=excluded.name_normalized""",
-            (
-                r.get("dot_number"), legal, dba, r.get("phy_street"), r.get("phy_city"),
-                r.get("phy_state"), r.get("phy_zip"), r.get("phy_country"), r.get("status_code"),
-                r.get("power_units"), name_norm,
             ),
         )
 

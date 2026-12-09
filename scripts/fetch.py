@@ -1,14 +1,8 @@
 #!/usr/bin/env python3
 """
 Pulls every DEP idling-charge row from NYC's OATH Hearings Division Case Status dataset
-(jz4z-kudi on data.cityofnewyork.us) and writes a trimmed JSON snapshot, raw-deflate-compressed,
-to idling_violations.json.deflate.
-
-Raw deflate (zlib.compressobj with wbits=-15), not .gz: Apple's Compression framework decodes
-raw deflate directly (`(data as NSData).decompressed(using: .zlib)`) with no header-stripping
-code needed on the Swift side. A real gzip file has an extra 10-byte header + 8-byte trailer
-that framework doesn't understand, so producing actual gzip here would just mean writing that
-parsing by hand in Swift for no benefit.
+(jz4z-kudi on data.cityofnewyork.us) into oath.sqlite (see db.py) — TruckNarcAI opens this file
+directly with GRDB, indexed by plate, no JSON decoding on-device.
 
 Why this filter: a complaint only counts as a "prior" under 15 RCNY 43-01(5) if it's a DEP
 §24-163 idling finding. Pulling just that subset (instead of the full ~2.9M-row OATH dataset)
@@ -42,7 +36,6 @@ total row count below which the whole run fails loudly (non-zero exit, no commit
 quietly overwriting good data with bad.
 """
 import json
-import zlib
 import subprocess
 import sys
 import time
@@ -113,7 +106,7 @@ def fetch_page(offset: int, where: str) -> list:
 
 
 def main():
-    conn = db.connect()
+    conn = db.connect("oath")
     cursor = db.get_cursor(conn, "oath_idling")
     # First run ever (no cursor yet) does the full historical pull, same as before; every run
     # after only asks Socrata for rows past the last one we've already ingested — see db.py's
@@ -151,24 +144,11 @@ def main():
         total = conn.execute("SELECT COUNT(*) FROM oath_idling").fetchone()[0]
         db.set_sync_state(conn, "oath_idling", new_cursor, total)
         conn.commit()
-    conn.close()
-
-    # Legacy JSON output, kept only until TruckNarcAI ships reading data.sqlite directly — once
-    # it does, delete this block (and the import json/zlib at the top) rather than keep
-    # maintaining two copies of the same data. Only regenerated on the one-time full fetch — an
-    # incremental run's `rows` is just the day's delta, not the whole dataset, so rewriting the
-    # legacy file from it would corrupt it the exact way the validation above exists to prevent.
-    if is_full_fetch:
-        raw = json.dumps(rows, separators=(",", ":")).encode("utf-8")
-        compressor = zlib.compressobj(9, zlib.DEFLATED, -15)
-        compressed = compressor.compress(raw) + compressor.flush()
-        with open("idling_violations.json.deflate", "wb") as f:
-            f.write(compressed)
-        print(f"Wrote {len(rows)} rows ({len(raw)} bytes raw, {len(compressed)} bytes compressed) "
-              f"to idling_violations.json.deflate")
+        print(f"{'Full fetch' if is_full_fetch else 'Incremental run'}: "
+              f"{len(rows)} row(s) upserted into oath.sqlite ({total} total)")
     else:
-        print(f"Incremental run: {len(rows)} new/changed row(s) upserted into data.sqlite "
-              f"(idling_violations.json.deflate left as-is)")
+        print("Incremental run: no new rows")
+    conn.close()
 
 
 if __name__ == "__main__":

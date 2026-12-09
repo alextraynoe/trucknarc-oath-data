@@ -3,8 +3,8 @@
 Pulls NJ Division of Consumer Affairs (mylicense.com) license records — both BUSINESS entities
 and individual PERSON licensees — for trade categories relevant to trucking/idling complaints:
 companies and sole proprietors likely to operate trucks in NYC but registered in NJ (Home
-Improvement Contractors, Electrical Contractors, HVACR, Master Plumbers). Writes a trimmed JSON
-snapshot, raw-deflate-compressed, to nj_licenses.json.deflate. This is a free, genuinely-no-cost
+Improvement Contractors, Electrical Contractors, HVACR, Master Plumbers), into nj_licenses.sqlite
+(see db.py). This is a free, genuinely-no-cost
 government source (confirmed via a live "$0.00" charge screen on 12/8/2026) that NJ otherwise has
 no equivalent for — NJ's actual corporate registry (DORES) charges ~2.3 cents/record for bulk
 data and has no free bulk option.
@@ -48,13 +48,10 @@ data the snapshot doesn't need to carry. Deliberately drops issue_date (narrow u
 keeps expiration_date and license_status_name since "Expired"/"Closed" vs "Active" is the main
 signal for whether an address is still current.
 
-Positional arrays, not keyed objects — same reasoning as fetch_fmcsa.py / fetch_ny_corporations.py.
 """
-import json
 import re
 import sys
 import tempfile
-import zlib
 from pathlib import Path
 
 from playwright.sync_api import sync_playwright
@@ -216,20 +213,13 @@ def main():
     # No stable cursor exists for this source (a full Playwright scrape every run is the only
     # option — see db.replace_nj_licenses), so this always fully replaces the table rather than
     # upserting an incremental delta like the other three sources.
-    conn = db.connect()
+    conn = db.connect("nj_licenses")
     db.replace_nj_licenses(conn, [dict(zip(FIELDS, row)) for row in all_rows])
     db.set_sync_state(conn, "nj_licenses", "full-replace", len(all_rows))
     conn.commit()
     conn.close()
 
-    raw = json.dumps(all_rows, separators=(",", ":")).encode("utf-8")
-    compressor = zlib.compressobj(9, zlib.DEFLATED, -15)
-    compressed = compressor.compress(raw) + compressor.flush()
-    with open("nj_licenses.json.deflate", "wb") as f:
-        f.write(compressed)
-
-    print(f"Wrote {len(all_rows)} rows ({len(raw)} bytes raw, {len(compressed)} bytes compressed) "
-          f"to nj_licenses.json.deflate")
+    print(f"Wrote {len(all_rows)} rows to nj_licenses.sqlite")
 
 
 if __name__ == "__main__":

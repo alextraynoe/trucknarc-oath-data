@@ -2,11 +2,11 @@
 """
 Pulls NY State Department of State's "Active Corporations: Beginning 1800" dataset
 (data.ny.gov, Socrata id 347w-7jig — ~829K active NY corporations/LLCs, domestic and
-foreign-qualified) and writes a trimmed JSON snapshot, raw-deflate-compressed, to
-ny_corporations.json.deflate — a second, independent local address source alongside
-fmcsa_carriers.json.deflate.
+foreign-qualified) into ny_corporations.sqlite (see db.py) — a local address source alongside
+OATH, for respondents never FMCSA-registered (FMCSA is looked up live instead, not mirrored
+locally — see FMCSAClient.swift and db.py's own module docstring for why).
 
-Why a second source at all: FMCSA registration is only required for carriers running
+Why this source at all: FMCSA registration is only required for carriers running
 interstate/heavy commercial vehicles — a huge share of NYC idling respondents (local
 elevator/HVAC/fire-protection/flooring contractors with a single van) never register with
 FMCSA at all, but ARE incorporated in NY. Tested against two weeks of Alex's real filings
@@ -25,7 +25,6 @@ page actually parses to a list, and refuse to write/commit if the final count fa
 of what's normal.
 """
 import json
-import zlib
 import subprocess
 import sys
 import time
@@ -74,7 +73,7 @@ def fetch_page(offset: int, where: str) -> list:
 
 
 def main():
-    conn = db.connect()
+    conn = db.connect("ny_corporations")
     cursor = db.get_cursor(conn, "ny_corporations")
     where = f"dos_id > '{cursor}'" if cursor else ""
     is_full_fetch = cursor is None
@@ -102,25 +101,11 @@ def main():
         total = conn.execute("SELECT COUNT(*) FROM ny_corporations").fetchone()[0]
         db.set_sync_state(conn, "ny_corporations", new_cursor, total)
         conn.commit()
-    conn.close()
-
-    # Legacy JSON output, kept only until TruckNarcAI ships reading data.sqlite directly — see
-    # fetch.py's identical comment. Only regenerated on the one-time full fetch.
-    if is_full_fetch:
-        # Positional arrays, not keyed objects — field names repeated 829K times would roughly
-        # double the raw JSON for no benefit (same lesson as the Company Tiers snapshot). Order
-        # matches FIELDS above; the app decodes by position.
-        compact = [[row.get(f) for f in FIELDS] for row in rows]
-        raw = json.dumps(compact, separators=(",", ":")).encode("utf-8")
-        compressor = zlib.compressobj(9, zlib.DEFLATED, -15)
-        compressed = compressor.compress(raw) + compressor.flush()
-        with open("ny_corporations.json.deflate", "wb") as f:
-            f.write(compressed)
-        print(f"Wrote {len(rows)} rows ({len(raw)} bytes raw, {len(compressed)} bytes compressed) "
-              f"to ny_corporations.json.deflate")
+        print(f"{'Full fetch' if is_full_fetch else 'Incremental run'}: "
+              f"{len(rows)} row(s) upserted into ny_corporations.sqlite ({total} total)")
     else:
-        print(f"Incremental run: {len(rows)} new row(s) upserted into data.sqlite "
-              f"(ny_corporations.json.deflate left as-is)")
+        print("Incremental run: no new rows")
+    conn.close()
 
 
 if __name__ == "__main__":
