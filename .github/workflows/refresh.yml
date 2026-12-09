@@ -17,21 +17,33 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       # Each fetch is independent and can fail on its own (NYC's OATH API has had real outages;
-      # FMCSA's is a separate, unrelated service) — `continue-on-error` so one source being down
-      # doesn't also block refreshing the other. Either script refuses to write/commit its own
-      # file on a bad run (see each script's own validation), so a failure here just means that
-      # one file stays as it was, not that it's overwritten with something broken.
+      # FMCSA's is a separate, unrelated service; NY DOS and NJ mylicense.com are separate again)
+      # — `continue-on-error` so one source being down doesn't also block refreshing the others.
+      # Every script refuses to write/commit its own file on a bad run (see each script's own
+      # validation), so a failure here just means that one file stays as it was, not that it's
+      # overwritten with something broken.
       - name: Fetch latest idling-violations snapshot
         run: python3 scripts/fetch.py
         continue-on-error: true
       - name: Fetch latest FMCSA carriers snapshot
         run: python3 scripts/fetch_fmcsa.py
         continue-on-error: true
+      - name: Fetch latest NY corporations snapshot
+        run: python3 scripts/fetch_ny_corporations.py
+        continue-on-error: true
+      - name: Install Playwright (for NJ license fetch)
+        run: |
+          pip install playwright
+          playwright install chromium --with-deps
+        continue-on-error: true
+      - name: Fetch latest NJ licenses snapshot
+        run: python3 scripts/fetch_nj_licenses.py
+        continue-on-error: true
       - name: Commit if changed
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
-          git add idling_violations.json.deflate fmcsa_carriers.json.deflate
+          git add idling_violations.json.deflate fmcsa_carriers.json.deflate ny_corporations.json.deflate nj_licenses.json.deflate
           git diff --staged --quiet && echo "No changes" && exit 0
           git commit -m "Refresh data snapshots"
           git push
