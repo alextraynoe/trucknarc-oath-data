@@ -24,10 +24,18 @@ jobs:
       # fetches (cursor-based, see db.py) have something to build on; a genuinely first-ever run
       # has no release yet, so a missing download here just means every source does its one-time
       # full backfill.
-      - name: Download previous data.sqlite
+      # The release holds data.sqlite.deflate (raw-deflate compressed, see pack_db.py) rather
+      # than the plain file — compressed, this is currently ~1/4 the size, and TruckNarcAI's own
+      # download must stay small since it's fetched to a phone, not another CI runner.
+      - name: Download and unpack previous data.sqlite
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: gh release download data-latest -p data.sqlite --clobber || echo "no previous release yet — full backfill this run"
+        run: |
+          if gh release download data-latest -p data.sqlite.deflate --clobber; then
+            python3 scripts/unpack_db.py
+          else
+            echo "no previous release yet — full backfill this run"
+          fi
       # Each fetch is independent and can fail on its own (NYC's OATH API has had real outages;
       # FMCSA's is a separate, unrelated service; NY DOS and NJ mylicense.com are separate again)
       # — `continue-on-error` so one source being down doesn't also block refreshing the others.
@@ -51,7 +59,7 @@ jobs:
       - name: Fetch latest NJ licenses snapshot
         run: python3 scripts/fetch_nj_licenses.py
         continue-on-error: true
-      - name: Publish data.sqlite to the data-latest release
+      - name: Compress and publish data.sqlite to the data-latest release
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
@@ -59,8 +67,9 @@ jobs:
             echo "no data.sqlite produced this run (every fetch step failed) — nothing to publish"
             exit 0
           fi
+          python3 scripts/pack_db.py
           gh release view data-latest >/dev/null 2>&1 || gh release create data-latest --title "Latest data snapshot" --notes "Auto-updated by refresh.yml — see README for schema."
-          gh release upload data-latest data.sqlite --clobber
+          gh release upload data-latest data.sqlite.deflate --clobber
       - name: Commit legacy JSON snapshots if changed
         run: |
           git config user.name "github-actions[bot]"

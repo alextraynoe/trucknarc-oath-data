@@ -18,19 +18,24 @@ first only fetches and UPSERTs rows past the last one already ingested, recorded
 NJ licenses has no such cursor (a full Playwright scrape is the only option each time), so its
 table is fully replaced every run instead.
 
-**`data.sqlite` is NOT committed to git.** A single run already exceeds GitHub's 100MB per-file
-limit once FMCSA's 2.25M rows are loaded (~300MB+ uncompressed, growing), and a binary that size
-changing daily would bloat repo history without bound regardless of the size limit. It's instead
-published as an asset on the `data-latest` GitHub Release — free, unlimited-bandwidth download on
-a public repo, no Git LFS needed:
+**`data.sqlite` is NOT committed to git**, and the release asset is `data.sqlite.deflate`, not the
+plain file. A single run already exceeds GitHub's 100MB per-file git limit once FMCSA's 2.25M
+rows are loaded (741MB uncompressed with all four tables populated, growing), and a binary that
+size changing daily would bloat repo history without bound regardless of the size limit — so it's
+published instead as an asset on the `data-latest` GitHub Release (free, unlimited-bandwidth
+download on a public repo, no Git LFS needed). It's also compressed before upload
+(`scripts/pack_db.py`, raw deflate wbits=-15 — same convention as the four `.json.deflate` files
+below, chosen so Apple's Compression framework on the TruckNarcAI side can decode it with no
+header-stripping code): 741MB measured down to 255MB. That matters on a phone, which is
+downloading this over a real cellular/wifi connection, not a CI runner's own network:
 
 ```
-https://github.com/alextraynoe/trucknarc-oath-data/releases/download/data-latest/data.sqlite
+https://github.com/alextraynoe/trucknarc-oath-data/releases/download/data-latest/data.sqlite.deflate
 ```
 
-Each workflow run downloads whatever was last published there before fetching, so the incremental
-cursors in `sync_state` carry forward day to day, then re-uploads the updated file to the same
-release tag (`gh release upload data-latest data.sqlite --clobber`).
+Each workflow run downloads and unpacks (`scripts/unpack_db.py`) whatever was last published
+there before fetching, so the incremental cursors in `sync_state` carry forward day to day, then
+re-compresses and re-uploads the updated file to the same release tag.
 
 The four `.json.deflate` files below are kept for now only as a bridge until TruckNarcAI ships
 reading `data.sqlite` directly — they're small enough (compressed) to commit normally, but each
