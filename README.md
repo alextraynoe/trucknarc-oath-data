@@ -1,8 +1,42 @@
 # trucknarc-oath-data
 
-Four daily-refreshed snapshots TruckNarcAI downloads instead of making a live, per-draft Socrata
-(or site-specific) query every time — all raw-deflate compressed, not gzip (see each fetch
-script for why).
+`data.sqlite` is the primary artifact: one SQLite file with four tables (`oath_idling`,
+`fmcsa_carriers`, `ny_corporations`, `nj_licenses`) plus a `sync_state` table recording each
+source's last-ingested cursor, built and incrementally maintained by `scripts/db.py` and the four
+`fetch_*.py` scripts below. TruckNarcAI downloads and opens it directly (GRDB) — no JSON decode,
+no full-dataset array held in memory on-device. That matters: decoding the old multi-hundred-
+thousand-row JSON blobs into memory was crashing the app on lower-RAM devices (iPhone XR),
+diagnosed via on-device crash logs 12/9/2026, every single one rooted in a `*SnapshotService`
+JSON decode. `oath_idling` carries precomputed, indexed `plate_normalized`/`plate_state` columns
+(parsed from `violation_details` the same way `PriorOffense.parsePlate` does on-device) so a plate
+lookup is an indexed query, not a per-row regex scan; the three company tables carry an indexed
+`name_normalized` column the same way.
+
+Incremental: OATH (by `ticket_number`), NY corporations (by `dos_id`), and FMCSA (by
+`dot_number`) each use Socrata's own `$order` column as a stable cursor — every run after the
+first only fetches and UPSERTs rows past the last one already ingested, recorded in `sync_state`.
+NJ licenses has no such cursor (a full Playwright scrape is the only option each time), so its
+table is fully replaced every run instead.
+
+**`data.sqlite` is NOT committed to git.** A single run already exceeds GitHub's 100MB per-file
+limit once FMCSA's 2.25M rows are loaded (~300MB+ uncompressed, growing), and a binary that size
+changing daily would bloat repo history without bound regardless of the size limit. It's instead
+published as an asset on the `data-latest` GitHub Release — free, unlimited-bandwidth download on
+a public repo, no Git LFS needed:
+
+```
+https://github.com/alextraynoe/trucknarc-oath-data/releases/download/data-latest/data.sqlite
+```
+
+Each workflow run downloads whatever was last published there before fetching, so the incremental
+cursors in `sync_state` carry forward day to day, then re-uploads the updated file to the same
+release tag (`gh release upload data-latest data.sqlite --clobber`).
+
+The four `.json.deflate` files below are kept for now only as a bridge until TruckNarcAI ships
+reading `data.sqlite` directly — they're small enough (compressed) to commit normally, but each
+fetch script only rewrites its own on a full (first) fetch, not on an incremental run, so don't
+expect them to track `data.sqlite` day-to-day once this has been running a while. All raw-deflate
+compressed, not gzip (see each fetch script for why).
 
 ## `idling_violations.json.deflate`
 

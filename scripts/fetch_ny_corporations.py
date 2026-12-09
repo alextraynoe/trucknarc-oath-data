@@ -30,6 +30,8 @@ import subprocess
 import sys
 import time
 
+import db
+
 ENDPOINT = "https://data.ny.gov/resource/347w-7jig.json"
 PAGE_SIZE = 50000
 FIELDS = [
@@ -42,14 +44,16 @@ FIELDS = [
 MIN_PLAUSIBLE_ROWS = 400_000
 
 
-def fetch_page(offset: int) -> list:
+def fetch_page(offset: int, where: str) -> list:
+    args = ["curl", "-s", "-m", "90", "-G", ENDPOINT, "-w", "\n%{http_code}",
+            "--data-urlencode", f"$select={','.join(FIELDS)}",
+            "--data-urlencode", "$order=dos_id",
+            "--data-urlencode", f"$limit={PAGE_SIZE}",
+            "--data-urlencode", f"$offset={offset}"]
+    if where:
+        args += ["--data-urlencode", f"$where={where}"]
     for attempt in range(3):
-        out = subprocess.run(["curl", "-s", "-m", "90", "-G", ENDPOINT, "-w", "\n%{http_code}",
-                               "--data-urlencode", f"$select={','.join(FIELDS)}",
-                               "--data-urlencode", "$order=dos_id",
-                               "--data-urlencode", f"$limit={PAGE_SIZE}",
-                               "--data-urlencode", f"$offset={offset}"],
-                              capture_output=True, timeout=100)
+        out = subprocess.run(args, capture_output=True, timeout=100)
         if out.returncode == 0 and out.stdout:
             text = out.stdout.decode("utf-8", errors="replace")
             body, _, status = text.rpartition("\n")
@@ -70,10 +74,15 @@ def fetch_page(offset: int) -> list:
 
 
 def main():
+    conn = db.connect()
+    cursor = db.get_cursor(conn, "ny_corporations")
+    where = f"dos_id > '{cursor}'" if cursor else ""
+    is_full_fetch = cursor is None
+
     rows = []
     offset = 0
     while True:
-        page = fetch_page(offset)
+        page = fetch_page(offset, where)
         if not page:
             break
         rows.extend(page)
@@ -82,24 +91,36 @@ def main():
         if len(page) < PAGE_SIZE:
             break
 
-    if len(rows) < MIN_PLAUSIBLE_ROWS:
+    if is_full_fetch and len(rows) < MIN_PLAUSIBLE_ROWS:
         print(f"REFUSING TO WRITE: only {len(rows)} rows, below the {MIN_PLAUSIBLE_ROWS} floor — "
               f"leaving the existing committed snapshot untouched.", file=sys.stderr)
         sys.exit(1)
 
-    # Positional arrays, not keyed objects — field names repeated 829K times would roughly
-    # double the raw JSON for no benefit (same lesson as the Company Tiers snapshot). Order
-    # matches FIELDS above; the app decodes by position.
-    compact = [[row.get(f) for f in FIELDS] for row in rows]
+    if rows:
+        db.upsert_ny_corporations(conn, rows)
+        new_cursor = max(r["dos_id"] for r in rows if r.get("dos_id"))
+        total = conn.execute("SELECT COUNT(*) FROM ny_corporations").fetchone()[0]
+        db.set_sync_state(conn, "ny_corporations", new_cursor, total)
+        conn.commit()
+    conn.close()
 
-    raw = json.dumps(compact, separators=(",", ":")).encode("utf-8")
-    compressor = zlib.compressobj(9, zlib.DEFLATED, -15)
-    compressed = compressor.compress(raw) + compressor.flush()
-    with open("ny_corporations.json.deflate", "wb") as f:
-        f.write(compressed)
-
-    print(f"Wrote {len(rows)} rows ({len(raw)} bytes raw, {len(compressed)} bytes compressed) "
-          f"to ny_corporations.json.deflate")
+    # Legacy JSON output, kept only until TruckNarcAI ships reading data.sqlite directly — see
+    # fetch.py's identical comment. Only regenerated on the one-time full fetch.
+    if is_full_fetch:
+        # Positional arrays, not keyed objects — field names repeated 829K times would roughly
+        # double the raw JSON for no benefit (same lesson as the Company Tiers snapshot). Order
+        # matches FIELDS above; the app decodes by position.
+        compact = [[row.get(f) for f in FIELDS] for row in rows]
+        raw = json.dumps(compact, separators=(",", ":")).encode("utf-8")
+        compressor = zlib.compressobj(9, zlib.DEFLATED, -15)
+        compressed = compressor.compress(raw) + compressor.flush()
+        with open("ny_corporations.json.deflate", "wb") as f:
+            f.write(compressed)
+        print(f"Wrote {len(rows)} rows ({len(raw)} bytes raw, {len(compressed)} bytes compressed) "
+              f"to ny_corporations.json.deflate")
+    else:
+        print(f"Incremental run: {len(rows)} new row(s) upserted into data.sqlite "
+              f"(ny_corporations.json.deflate left as-is)")
 
 
 if __name__ == "__main__":

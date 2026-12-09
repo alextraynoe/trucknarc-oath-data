@@ -47,6 +47,8 @@ import subprocess
 import sys
 import time
 
+import db
+
 ENDPOINT = "https://data.cityofnewyork.us/resource/jz4z-kudi.json"
 PAGE_SIZE = 50000
 # The real count has been ~365K-372K every successful run since this was built (11/25/2026).
@@ -73,14 +75,7 @@ WHERE = "issuing_agency like 'DEP%' AND (" + " OR ".join(
 ) + ")"
 
 
-def fetch_page(offset: int) -> list:
-    params = {
-        "$select": ",".join(FIELDS),
-        "$where": WHERE,
-        "$order": "ticket_number",
-        "$limit": str(PAGE_SIZE),
-        "$offset": str(offset),
-    }
+def fetch_page(offset: int, where: str) -> list:
     # curl, not urllib — this project's own CLAUDE.md notes urllib's SSL verification fails
     # under isolated/sandboxed Python; curl sidesteps it cleanly. `-w "\n%{http_code}"` appends
     # the status code as a trailing line, since curl's own exit code stays 0 even for a 4xx/5xx
@@ -88,9 +83,9 @@ def fetch_page(offset: int) -> list:
     # reading this, a Socrata error response looked identical to success.
     for attempt in range(3):
         out = subprocess.run(["curl", "-s", "-m", "60", "-G", ENDPOINT, "-w", "\n%{http_code}",
-                               "--data-urlencode", f"$select={params['$select']}",
-                               "--data-urlencode", f"$where={WHERE}",
-                               "--data-urlencode", f"$order={params['$order']}",
+                               "--data-urlencode", f"$select={','.join(FIELDS)}",
+                               "--data-urlencode", f"$where={where}",
+                               "--data-urlencode", "$order=ticket_number",
                                "--data-urlencode", f"$limit={PAGE_SIZE}",
                                "--data-urlencode", f"$offset={offset}"],
                               capture_output=True, timeout=70)
@@ -118,10 +113,19 @@ def fetch_page(offset: int) -> list:
 
 
 def main():
+    conn = db.connect()
+    cursor = db.get_cursor(conn, "oath_idling")
+    # First run ever (no cursor yet) does the full historical pull, same as before; every run
+    # after only asks Socrata for rows past the last one we've already ingested — see db.py's
+    # module docstring for why `ticket_number` (already the `$order` column here) is a safe,
+    # monotonically-assigned cursor for this dataset.
+    where = WHERE + (f" AND ticket_number > '{cursor}'" if cursor else "")
+    is_full_fetch = cursor is None
+
     rows = []
     offset = 0
     while True:
-        page = fetch_page(offset)
+        page = fetch_page(offset, where)
         if not page:
             break
         rows.extend(page)
@@ -130,23 +134,41 @@ def main():
         if len(page) < PAGE_SIZE:
             break
 
-    if len(rows) < MIN_PLAUSIBLE_ROWS:
+    if is_full_fetch and len(rows) < MIN_PLAUSIBLE_ROWS:
         # Fail loudly instead of writing/committing — a short run here used to silently overwrite
         # a good snapshot with a broken one, breaking prior-offense lookups on every phone with no
-        # visible cause until someone actually noticed the feature wasn't working.
+        # visible cause until someone actually noticed the feature wasn't working. Only applies to
+        # the one-time full fetch — a normal incremental run legitimately returns a small number
+        # of new rows, sometimes zero.
         print(f"REFUSING TO WRITE: only {len(rows)} rows, below the {MIN_PLAUSIBLE_ROWS} floor — "
               f"this run almost certainly hit a Socrata error partway through. Leaving the "
               f"existing committed snapshot untouched.", file=sys.stderr)
         sys.exit(1)
 
-    raw = json.dumps(rows, separators=(",", ":")).encode("utf-8")
-    compressor = zlib.compressobj(9, zlib.DEFLATED, -15)
-    compressed = compressor.compress(raw) + compressor.flush()
-    with open("idling_violations.json.deflate", "wb") as f:
-        f.write(compressed)
+    if rows:
+        db.upsert_oath(conn, rows)
+        new_cursor = max(r["ticket_number"] for r in rows if r.get("ticket_number"))
+        total = conn.execute("SELECT COUNT(*) FROM oath_idling").fetchone()[0]
+        db.set_sync_state(conn, "oath_idling", new_cursor, total)
+        conn.commit()
+    conn.close()
 
-    print(f"Wrote {len(rows)} rows ({len(raw)} bytes raw, {len(compressed)} bytes compressed) "
-          f"to idling_violations.json.deflate")
+    # Legacy JSON output, kept only until TruckNarcAI ships reading data.sqlite directly — once
+    # it does, delete this block (and the import json/zlib at the top) rather than keep
+    # maintaining two copies of the same data. Only regenerated on the one-time full fetch — an
+    # incremental run's `rows` is just the day's delta, not the whole dataset, so rewriting the
+    # legacy file from it would corrupt it the exact way the validation above exists to prevent.
+    if is_full_fetch:
+        raw = json.dumps(rows, separators=(",", ":")).encode("utf-8")
+        compressor = zlib.compressobj(9, zlib.DEFLATED, -15)
+        compressed = compressor.compress(raw) + compressor.flush()
+        with open("idling_violations.json.deflate", "wb") as f:
+            f.write(compressed)
+        print(f"Wrote {len(rows)} rows ({len(raw)} bytes raw, {len(compressed)} bytes compressed) "
+              f"to idling_violations.json.deflate")
+    else:
+        print(f"Incremental run: {len(rows)} new/changed row(s) upserted into data.sqlite "
+              f"(idling_violations.json.deflate left as-is)")
 
 
 if __name__ == "__main__":

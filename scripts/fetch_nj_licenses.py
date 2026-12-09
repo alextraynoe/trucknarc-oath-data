@@ -58,6 +58,8 @@ from pathlib import Path
 
 from playwright.sync_api import sync_playwright
 
+import db
+
 BUSINESS_PROFESSIONS = [
     "Home Improvement Contractors",
     "Electrical Contractors",
@@ -206,6 +208,15 @@ def main():
               f"{MIN_PLAUSIBLE_ROWS} floor — leaving any existing committed snapshot untouched.",
               file=sys.stderr)
         sys.exit(1)
+
+    # No stable cursor exists for this source (a full Playwright scrape every run is the only
+    # option — see db.replace_nj_licenses), so this always fully replaces the table rather than
+    # upserting an incremental delta like the other three sources.
+    conn = db.connect()
+    db.replace_nj_licenses(conn, [dict(zip(FIELDS, row)) for row in all_rows])
+    db.set_sync_state(conn, "nj_licenses", "full-replace", len(all_rows))
+    conn.commit()
+    conn.close()
 
     raw = json.dumps(all_rows, separators=(",", ":")).encode("utf-8")
     compressor = zlib.compressobj(9, zlib.DEFLATED, -15)

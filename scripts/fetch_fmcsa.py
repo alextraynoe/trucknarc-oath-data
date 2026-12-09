@@ -31,6 +31,8 @@ import subprocess
 import sys
 import time
 
+import db
+
 # Outside the repo on purpose — this is resume state, not something to ever commit.
 CHECKPOINT_PATH = "/private/tmp/claude-501/s/220790437983/scratchpad/fmcsa_fetch_checkpoint.jsonl"
 
@@ -58,11 +60,11 @@ MIN_PLAUSIBLE_ROWS = 1_500_000
 RETRY_PAUSES = [2, 4, 8, 15, 25, 40, 60, 90]
 
 
-def fetch_page(offset: int) -> list:
+def fetch_page(offset: int, where: str) -> list:
     for attempt, pause in enumerate(RETRY_PAUSES):
         out = subprocess.run(["curl", "-s", "-m", "60", "-G", ENDPOINT, "-w", "\n%{http_code}",
                                "--data-urlencode", f"$select={','.join(FIELDS)}",
-                               "--data-urlencode", f"$where={WHERE}",
+                               "--data-urlencode", f"$where={where}",
                                "--data-urlencode", "$order=dot_number",
                                "--data-urlencode", f"$limit={PAGE_SIZE}",
                                "--data-urlencode", f"$offset={offset}"],
@@ -98,6 +100,15 @@ def load_checkpoint():
 
 
 def main():
+    conn = db.connect()
+    cursor = db.get_cursor(conn, "fmcsa_carriers")
+    # Same incremental approach as fetch.py, with one known gap documented in db.py's module
+    # docstring: a carrier whose status_code flips from active to inactive after we've already
+    # ingested its dot_number is never revisited (nothing re-checks an already-seen cursor
+    # position). Acceptable for an address-lookup fallback; not pretended otherwise.
+    where = WHERE + (f" AND dot_number > '{cursor}'" if cursor else "")
+    is_full_fetch = cursor is None
+
     rows = load_checkpoint()
     offset = len(rows)  # Socrata's $offset need not align to a page boundary.
     if rows:
@@ -106,38 +117,53 @@ def main():
 
     with open(CHECKPOINT_PATH, "a") as cp_file:
         while True:
-            page = fetch_page(offset)
+            page = fetch_page(offset, where)
             if not page:
                 break
             # Positional arrays, not keyed objects — field names repeated 2.25M times would
             # nearly double the raw JSON for nothing (same lesson as ny_corporations and
-            # Company Tiers).
+            # Company Tiers). Still written here for the checkpoint/legacy-JSON path; the sqlite
+            # upsert below reads the original keyed `page` dicts instead.
             page_rows = [[row.get(f) for f in FIELDS] for row in page]
             for r in page_rows:
                 cp_file.write(json.dumps(r) + "\n")
             cp_file.flush()
             rows.extend(page_rows)
+            db.upsert_fmcsa(conn, page)
+            conn.commit()
             print(f"  fetched {len(rows)} rows so far...", file=sys.stderr)
             offset += len(page)
             if len(page) < PAGE_SIZE:
                 break
 
-    if len(rows) < MIN_PLAUSIBLE_ROWS:
+    if is_full_fetch and len(rows) < MIN_PLAUSIBLE_ROWS:
         print(f"REFUSING TO WRITE: only {len(rows)} rows, below the {MIN_PLAUSIBLE_ROWS} floor — "
               f"leaving the existing committed snapshot untouched (checkpoint kept for next run).",
               file=sys.stderr)
         sys.exit(1)
 
-    raw = json.dumps(rows, separators=(",", ":")).encode("utf-8")
-    compressor = zlib.compressobj(9, zlib.DEFLATED, -15)
-    compressed = compressor.compress(raw) + compressor.flush()
-    with open("fmcsa_carriers.json.deflate", "wb") as f:
-        f.write(compressed)
+    if rows:
+        new_cursor = max(r[0] for r in rows if r[0])  # FIELDS[0] == "dot_number"
+        total = conn.execute("SELECT COUNT(*) FROM fmcsa_carriers").fetchone()[0]
+        db.set_sync_state(conn, "fmcsa_carriers", new_cursor, total)
+        conn.commit()
+    conn.close()
 
     os.remove(CHECKPOINT_PATH)  # done — don't resume into a stale checkpoint on the next run
 
-    print(f"Wrote {len(rows)} rows ({len(raw)} bytes raw, {len(compressed)} bytes compressed) "
-          f"to fmcsa_carriers.json.deflate")
+    # Legacy JSON output, kept only until TruckNarcAI ships reading data.sqlite directly — see
+    # fetch.py's identical comment. Only regenerated on the one-time full fetch.
+    if is_full_fetch:
+        raw = json.dumps(rows, separators=(",", ":")).encode("utf-8")
+        compressor = zlib.compressobj(9, zlib.DEFLATED, -15)
+        compressed = compressor.compress(raw) + compressor.flush()
+        with open("fmcsa_carriers.json.deflate", "wb") as f:
+            f.write(compressed)
+        print(f"Wrote {len(rows)} rows ({len(raw)} bytes raw, {len(compressed)} bytes compressed) "
+              f"to fmcsa_carriers.json.deflate")
+    else:
+        print(f"Incremental run: {len(rows)} new row(s) upserted into data.sqlite "
+              f"(fmcsa_carriers.json.deflate left as-is)")
 
 
 if __name__ == "__main__":
