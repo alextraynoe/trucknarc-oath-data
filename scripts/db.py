@@ -99,11 +99,10 @@ CREATE TABLE IF NOT EXISTS oath_idling (
     respondent_address_zip_code TEXT,
     hearing_status TEXT,
     hearing_result TEXT,
-    violation_details TEXT,
-    charge_1_code_section TEXT, charge_1_code_description TEXT,
-    charge_2_code_section TEXT, charge_2_code_description TEXT,
-    charge_3_code_section TEXT, charge_3_code_description TEXT,
-    charge_4_code_section TEXT, charge_4_code_description TEXT,
+    charge_1_code_section TEXT, charge_1_code_id INTEGER,
+    charge_2_code_section TEXT, charge_2_code_id INTEGER,
+    charge_3_code_section TEXT, charge_3_code_id INTEGER,
+    charge_4_code_section TEXT, charge_4_code_id INTEGER,
     plate_normalized TEXT,
     plate_state TEXT,
     plate_complete INTEGER,
@@ -112,6 +111,21 @@ CREATE TABLE IF NOT EXISTS oath_idling (
 CREATE INDEX IF NOT EXISTS idx_oath_plate ON oath_idling(plate_normalized, plate_state, violation_day);
 CREATE INDEX IF NOT EXISTS idx_oath_respondent ON oath_idling(respondent_last_name);
 
+-- Only ~34 distinct charge descriptions exist across the whole dataset (DEP's charge wording is
+-- fixed boilerplate) but the raw text was 15.4% of the DB's bytes, repeated 373K times over.
+-- Normalized here instead: an id the app joins against, shipped once.
+CREATE TABLE IF NOT EXISTS charge_codes (
+    id INTEGER PRIMARY KEY,
+    description TEXT UNIQUE
+);
+
+-- `violation_details` (free-text vehicle description + plate) is NOT stored here at all — it was
+-- 49.5% of the DB's bytes alone, and is only ever read for the handful of tickets a plate check
+-- actually matches (0-20 per check, out of 373K rows), not the whole table. plate_normalized/
+-- plate_state/plate_complete (parsed from it right here, same as before) are what the app
+-- actually queries by; the free text itself is fetched live, on demand, only for matched tickets,
+-- straight from NYC's own public OATH dataset by ticket_number (same source, same data — just
+-- not mirrored locally for 373K rows nobody's plate check will ever touch).
 CREATE TABLE IF NOT EXISTS sync_state (
     source TEXT PRIMARY KEY,
     last_cursor TEXT,
@@ -183,6 +197,53 @@ def _migrate_oath(conn: sqlite3.Connection) -> None:
         conn.execute("CREATE INDEX IF NOT EXISTS idx_oath_plate ON oath_idling(plate_normalized, plate_state, violation_day)")
         conn.commit()
 
+    if "charge_1_code_id" not in cols:
+        # Shrink pass (12/9/2026): normalize the ~34 distinct charge descriptions into
+        # charge_codes + an id column, and drop violation_details entirely (see schema comment —
+        # it's fetched live per-ticket now, not mirrored for all 373K rows).
+        conn.executescript("""
+            CREATE TABLE IF NOT EXISTS charge_codes (id INTEGER PRIMARY KEY, description TEXT UNIQUE);
+            ALTER TABLE oath_idling ADD COLUMN charge_1_code_id INTEGER;
+            ALTER TABLE oath_idling ADD COLUMN charge_2_code_id INTEGER;
+            ALTER TABLE oath_idling ADD COLUMN charge_3_code_id INTEGER;
+            ALTER TABLE oath_idling ADD COLUMN charge_4_code_id INTEGER;
+        """)
+        for n in (1, 2, 3, 4):
+            conn.execute(f"""
+                INSERT OR IGNORE INTO charge_codes (description)
+                SELECT DISTINCT charge_{n}_code_description FROM oath_idling
+                WHERE charge_{n}_code_description IS NOT NULL AND charge_{n}_code_description != ''
+            """)
+            conn.execute(f"""
+                UPDATE oath_idling SET charge_{n}_code_id = (
+                    SELECT id FROM charge_codes WHERE description = oath_idling.charge_{n}_code_description
+                ) WHERE charge_{n}_code_description IS NOT NULL AND charge_{n}_code_description != ''
+            """)
+        conn.executescript("""
+            ALTER TABLE oath_idling DROP COLUMN charge_1_code_description;
+            ALTER TABLE oath_idling DROP COLUMN charge_2_code_description;
+            ALTER TABLE oath_idling DROP COLUMN charge_3_code_description;
+            ALTER TABLE oath_idling DROP COLUMN charge_4_code_description;
+            ALTER TABLE oath_idling DROP COLUMN violation_details;
+        """)
+        conn.commit()
+        conn.execute("VACUUM")
+
+
+_charge_code_cache: dict[str, int] = {}
+
+
+def charge_code_id(conn: sqlite3.Connection, description: str | None) -> int | None:
+    if not description:
+        return None
+    cached = _charge_code_cache.get(description)
+    if cached is not None:
+        return cached
+    conn.execute("INSERT OR IGNORE INTO charge_codes (description) VALUES (?)", (description,))
+    row = conn.execute("SELECT id FROM charge_codes WHERE description = ?", (description,)).fetchone()
+    _charge_code_cache[description] = row[0]
+    return row[0]
+
 
 def get_cursor(conn: sqlite3.Connection, source: str) -> str | None:
     row = conn.execute("SELECT last_cursor FROM sync_state WHERE source = ?", (source,)).fetchone()
@@ -200,19 +261,25 @@ def set_sync_state(conn: sqlite3.Connection, source: str, cursor: str, row_count
 
 def upsert_oath(conn: sqlite3.Connection, rows: list[dict]) -> None:
     for r in rows:
+        # violation_details is parsed for plate fields right here, then discarded — not stored
+        # (see schema comment: it's fetched live per-ticket on-device instead).
         plate, state, complete = parse_plate(r.get("violation_details"))
         vday = violation_day(r.get("violation_date"))
+        c1 = charge_code_id(conn, r.get("charge_1_code_description"))
+        c2 = charge_code_id(conn, r.get("charge_2_code_description"))
+        c3 = charge_code_id(conn, r.get("charge_3_code_description"))
+        c4 = charge_code_id(conn, r.get("charge_4_code_description"))
         conn.execute(
             """INSERT INTO oath_idling (
                 ticket_number, violation_date, issuing_agency, respondent_last_name,
                 respondent_address_house, respondent_address_borough, respondent_address_zip_code,
-                hearing_status, hearing_result, violation_details,
-                charge_1_code_section, charge_1_code_description,
-                charge_2_code_section, charge_2_code_description,
-                charge_3_code_section, charge_3_code_description,
-                charge_4_code_section, charge_4_code_description,
+                hearing_status, hearing_result,
+                charge_1_code_section, charge_1_code_id,
+                charge_2_code_section, charge_2_code_id,
+                charge_3_code_section, charge_3_code_id,
+                charge_4_code_section, charge_4_code_id,
                 plate_normalized, plate_state, plate_complete, violation_day
-            ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+            ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
             ON CONFLICT(ticket_number) DO UPDATE SET
                 violation_date=excluded.violation_date, issuing_agency=excluded.issuing_agency,
                 respondent_last_name=excluded.respondent_last_name,
@@ -220,26 +287,25 @@ def upsert_oath(conn: sqlite3.Connection, rows: list[dict]) -> None:
                 respondent_address_borough=excluded.respondent_address_borough,
                 respondent_address_zip_code=excluded.respondent_address_zip_code,
                 hearing_status=excluded.hearing_status, hearing_result=excluded.hearing_result,
-                violation_details=excluded.violation_details,
                 charge_1_code_section=excluded.charge_1_code_section,
-                charge_1_code_description=excluded.charge_1_code_description,
+                charge_1_code_id=excluded.charge_1_code_id,
                 charge_2_code_section=excluded.charge_2_code_section,
-                charge_2_code_description=excluded.charge_2_code_description,
+                charge_2_code_id=excluded.charge_2_code_id,
                 charge_3_code_section=excluded.charge_3_code_section,
-                charge_3_code_description=excluded.charge_3_code_description,
+                charge_3_code_id=excluded.charge_3_code_id,
                 charge_4_code_section=excluded.charge_4_code_section,
-                charge_4_code_description=excluded.charge_4_code_description,
+                charge_4_code_id=excluded.charge_4_code_id,
                 plate_normalized=excluded.plate_normalized, plate_state=excluded.plate_state,
                 plate_complete=excluded.plate_complete, violation_day=excluded.violation_day""",
             (
                 r.get("ticket_number"), r.get("violation_date"), r.get("issuing_agency"),
                 r.get("respondent_last_name"), r.get("respondent_address_house"),
                 r.get("respondent_address_borough"), r.get("respondent_address_zip_code"),
-                r.get("hearing_status"), r.get("hearing_result"), r.get("violation_details"),
-                r.get("charge_1_code_section"), r.get("charge_1_code_description"),
-                r.get("charge_2_code_section"), r.get("charge_2_code_description"),
-                r.get("charge_3_code_section"), r.get("charge_3_code_description"),
-                r.get("charge_4_code_section"), r.get("charge_4_code_description"),
+                r.get("hearing_status"), r.get("hearing_result"),
+                r.get("charge_1_code_section"), c1,
+                r.get("charge_2_code_section"), c2,
+                r.get("charge_3_code_section"), c3,
+                r.get("charge_4_code_section"), c4,
                 plate, state, int(complete) if complete is not None else None, vday,
             ),
         )
